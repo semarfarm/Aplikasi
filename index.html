@@ -960,7 +960,7 @@ html,body{overscroll-behavior:none;overflow-x:clip;touch-action:pan-x pan-y}
 <script type="module">
 import { initializeApp, getApps } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
 import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, createUserWithEmailAndPassword, updateProfile, signOut } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
-import { getFirestore, doc, getDoc, setDoc, updateDoc, writeBatch, serverTimestamp, collection, onSnapshot, getDocs, deleteDoc, query, where, orderBy, limit, addDoc } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
+import { initializeFirestore, persistentLocalCache, persistentMultipleTabManager, doc, getDoc, setDoc, updateDoc, writeBatch, serverTimestamp, deleteField, collection, onSnapshot, getDocs, deleteDoc, query, where, orderBy, limit, addDoc } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
 
 const firebaseConfig = {
   apiKey: "AIzaSyDH03xXp8Vgn21YamGw4Cr4QReWFpK4qO0",
@@ -976,29 +976,15 @@ const OWNER_UID = "GhqnPDV3irNvLraaUfY303zDZSi2";
 const FARM_ID = "semarfarm-main";
 const appFirebase = getApps().length ? getApps()[0] : initializeApp(firebaseConfig);
 const auth = getAuth(appFirebase);
-const db = getFirestore(appFirebase);
+// Antrean tulis disimpan di HP, jadi catatan tanpa sinyal tidak hilang saat aplikasi ditutup.
+const db = initializeFirestore(appFirebase, { localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }) });
 
 // API diagnostik minimal untuk script klasik; Firebase SDK tetap berada di module scope.
 window.SEMARFARM_FIREBASE_DIAGNOSTICS = Object.freeze({
   currentUser: () => auth.currentUser,
   readFarm: () => getDoc(doc(db, "farms", FARM_ID)),
   readMember: (uid) => getDoc(doc(db, "farms", FARM_ID, "members", uid)),
-  getBlokBDoc: async (id) => {
-    if (!/^B[1-5]$/.test(String(id))) throw new Error("BLOK_B_ID_INVALID");
-    const snap = await getDoc(doc(db, "farms", FARM_ID, "ponds", String(id)));
-    return { exists:snap.exists(), data:snap.exists()?snap.data():null };
-  },
-  writeBlokBDoc: async (id, pond, harvest) => {
-    if (!/^B[1-5]$/.test(String(id)) || pond?.id !== id || pond?.block !== "B" ||
-        harvest?.pondId !== id || harvest?.block !== "B") throw new Error("BLOK_B_SCOPE_REJECTED");
-    const pondRef=doc(db,"farms",FARM_ID,"ponds",id);
-    const logRef=doc(db,"farms",FARM_ID,"activityLogs",String(harvest.id));
-    const batch=writeBatch(db);
-    batch.set(pondRef,{...pond,updatedBy:auth.currentUser?.uid||"",updatedAt:serverTimestamp()});
-    batch.set(logRef,{...harvest,updatedBy:auth.currentUser?.uid||"",updatedAt:serverTimestamp()});
-    await batch.commit();
-    return true;
-  }
+
 });
 
 // ===== Push notifikasi (FCM + Cloudflare Worker) =====
@@ -1416,7 +1402,7 @@ function stopStructuredRealtime() {
 }
 function startSync(user, role, block) {
   stopStructuredRealtime();
-  const session = syncSession = { uid:user.uid, role, block, cache:{}, ready:false, profile:null, unsubs:[], timer:null, pending:null };
+  const session = syncSession = { uid:user.uid, role, block, cache:{}, base:{}, gone:{}, ready:false, profile:null, unsubs:[], timer:null, pending:[] };
   // Kosongkan cache HP supaya data lama / akun lain tidak ikut terunggah.
   window.SEMARFARM_REPLACE_STATE_FOR_RESET?.({
     ponds:[], tasks:[], logs:[], notifications:[],
@@ -1429,7 +1415,10 @@ function startSync(user, role, block) {
     const arrived = (key) => {
       if (syncSession !== session) return;
       if (session.ready) {
-        window.SEMARFARM_APPLY_FIRESTORE_DATA?.({ [key]: key === "profile" ? {...session.profile} : listFromCache(session, key) });
+        if (key === "profile") { session.baseProfile = fingerprint(session.profile); window.SEMARFARM_APPLY_FIRESTORE_DATA?.({ profile:{...session.profile} }); return; }
+        const list = listFromCache(session, key);
+        rememberBase(session, key, list);
+        window.SEMARFARM_APPLY_FIRESTORE_DATA?.({ [key]: list });
         return;
       }
       waiting.delete(key);
@@ -1438,15 +1427,22 @@ function startSync(user, role, block) {
       setTimeout(flushOrderOutbox, 0);
       const all = { ponds:listFromCache(session,"ponds"), tasks:listFromCache(session,"tasks"), logs:listFromCache(session,"logs") };
       if (session.profile) all.profile = {...session.profile};
+      Object.keys(SYNC_NAMES).forEach(k => rememberBase(session, k, all[k]));
+      session.baseProfile = fingerprint(session.profile || {farmName:"SEMARfarm",owner:"",location:""});
       window.SEMARFARM_APPLY_FIRESTORE_DATA?.(all);
       resolve();
     };
     const failed = (name) => (error) => { console.error("SEMARfarm realtime (" + name + "):", error); reject(error); };
     Object.entries(SYNC_NAMES).forEach(([key, name]) => {
       session.cache[key] = new Map();
+      session.base[key] = new Map();
+      session.gone[key] = new Set();
       const col = collection(db, "farms", FARM_ID, name);
       const source = role === "owner" ? col : query(col, where("block", "==", block));
       session.unsubs.push(onSnapshot(source, snap => {
+        const ada = new Set(snap.docs.map(d => d.id));
+        for (const id of session.cache[key].keys()) if (!ada.has(id)) session.gone[key].add(id);
+        ada.forEach(id => session.gone[key].delete(id));
         session.cache[key] = new Map(snap.docs.map(d => {
           const data = plainData(d.data());
           if (data.id === undefined) data.id = d.id;
@@ -1470,13 +1466,16 @@ function startSync(user, role, block) {
     }
   });
 }
-async function flushSync(session) {
-  if (syncSession !== session || !session.ready || !session.pending) return false;
-  const state = session.pending; session.pending = null;
+/* Hanya perubahan yang benar-benar dibuat di HP ini yang dikirim: dibandingkan dengan data
+   yang sedang tampil (base), bukan dengan data cloud terbaru, supaya data lama tidak menimpa HP lain. */
+function rememberBase(session, key, list) {
+  session.base[key] = new Map((list || []).map(x => [docIdOf(x.id), plainData(x)]));
+}
+function collectOps(session, state) {
   const owner = session.role === "owner";
   const ops = [];
   for (const [key, name] of Object.entries(SYNC_NAMES)) {
-    const seen = new Set();
+    const seen = new Set(), base = session.base[key], next = new Map(base);
     for (const item of (Array.isArray(state[key]) ? state[key] : [])) {
       const data = plainData(item);
       const id = docIdOf(data.id);
@@ -1485,33 +1484,53 @@ async function flushSync(session) {
       const pondId = String(key === "ponds" ? data.id : (data.pondId || data.details?.pondId || ""));
       const block = pondId.charAt(0).toUpperCase();
       if (!owner && block !== session.block) continue;
-      if (key !== "ponds" && pondId) data.pondId = pondId;
-      const old = session.cache[key].get(id);
-      if (old && old.print === fingerprint(data)) continue;
-      if (!owner && key === "logs" && old) continue; // catatan lama hanya boleh diubah Owner
+      const prev = base.get(id);
+      if (prev && fingerprint(prev) === fingerprint(data)) continue; // tidak diubah di HP ini
+      if (prev && session.gone[key].has(id)) continue; // sudah dihapus HP lain, jangan dihidupkan lagi
+      if (!owner && key === "logs" && prev) continue; // catatan lama hanya boleh diubah Owner
+      next.set(id, data);
       const extra = { block, updatedBy:session.uid, updatedAt:serverTimestamp() };
-      if (key === "logs") extra.createdBy = old?.createdBy || session.uid;
-      ops.push({ ref:doc(db, "farms", FARM_ID, name, id), data:{ ...data, ...extra } });
+      if (key !== "ponds" && pondId) extra.pondId = pondId;
+      const ref = doc(db, "farms", FARM_ID, name, id);
+      if (!prev) {
+        if (key === "logs") extra.createdBy = session.uid;
+        ops.push({ ref, data:{ ...data, ...extra } });
+        continue;
+      }
+      // Dokumen lama: kirim kolom yang berubah saja.
+      const changed = [...new Set([...Object.keys(prev), ...Object.keys(data)])]
+        .filter(f => fingerprint(prev[f]) !== fingerprint(data[f]));
+      const payload = {};
+      changed.forEach(f => { payload[f] = f in data ? data[f] : deleteField(); });
+      Object.assign(payload, extra);
+      ops.push({ ref, data:payload, options:{ mergeFields:[...new Set([...changed, ...Object.keys(extra)])] } });
     }
     // Hapus hanya oleh Owner, hanya tugas dan kolam (ganti kode kolam).
     if (owner && (key === "tasks" || (key === "ponds" && seen.size))) {
-      for (const id of session.cache[key].keys())
-        if (!seen.has(id)) ops.push({ ref:doc(db, "farms", FARM_ID, name, id), remove:true });
+      for (const id of base.keys())
+        if (!seen.has(id)) { next.delete(id); ops.push({ ref:doc(db, "farms", FARM_ID, name, id), remove:true }); }
     }
+    session.base[key] = next;
   }
-  if (owner && state.profile && fingerprint(state.profile) !== fingerprint(session.profile || {farmName:"SEMARfarm",owner:"",location:""})) {
+  if (owner && state.profile && fingerprint(state.profile) !== session.baseProfile) {
+    session.baseProfile = fingerprint(state.profile);
     session.profile = {...state.profile};
-    ops.push({ ref:doc(db, "farms", FARM_ID), data:{ profile:state.profile, updatedAt:serverTimestamp() }, merge:true });
+    ops.push({ ref:doc(db, "farms", FARM_ID), data:{ profile:state.profile, updatedAt:serverTimestamp() }, options:{ merge:true } });
   }
-  if (!ops.length) return;
+  return ops;
+}
+async function flushSync(session) {
+  if (syncSession !== session || !session.ready || !session.pending.length) return false;
+  const ops = session.pending.splice(0);
   try {
     const commits = [];
     for (let i = 0; i < ops.length; i += 400) {
       const batch = writeBatch(db);
       ops.slice(i, i + 400).forEach(op => op.remove ? batch.delete(op.ref)
-        : op.merge ? batch.set(op.ref, op.data, {merge:true}) : batch.set(op.ref, op.data));
+        : op.options ? batch.set(op.ref, op.data, op.options) : batch.set(op.ref, op.data));
       commits.push(batch.commit());
     }
+    if (!navigator.onLine) window.notify?.("Tanpa sinyal: tersimpan di HP, dikirim saat tersambung.");
     await Promise.all(commits);
     return true;
   } catch (error) {
@@ -1523,7 +1542,7 @@ async function flushSync(session) {
 function queueSync(state) {
   const session = syncSession;
   if (!session || !session.ready || session.role === "viewer" || auth.currentUser?.uid !== session.uid) return;
-  session.pending = JSON.parse(JSON.stringify(state));
+  session.pending.push(...collectOps(session, state));
   clearTimeout(session.timer);
   session.timer = setTimeout(() => flushSync(session), 0);
 }
@@ -2068,30 +2087,9 @@ function missedFeedDocs(p){
  }
  return out;
 }
-/* Sekali pakai: pakan B2 DOC 1–69 total 2.050 kg, dibagi rata ke hari yang belum tercatat. */
-function rencanaPakanB2(p){
- const c=p&&p.cycleData,a=window.SEMARFARM_AUTH_SESSION;
- if(!p||p.id!=='B2'||!c||c.status!=='active'||c.startDate!=='2026-09-30'||a?.status!=='active'||a.role!=='owner')return null;
- const days=missedFeedDocs(p).filter(x=>x.doc<=69);if(!days.length)return null;
- const last=new Date(Date.UTC(2026,8,30+68)).toISOString().slice(0,10);
- const ada=state.logs.filter(l=>l.pondId==='B2'&&l.type==='Pakan'&&l.cycleId===c.cycleId&&l.date>=c.startDate&&l.date<=last).reduce((n,l)=>n+Number(l.amount||0),0);
- const sisa=Math.round((2050-ada)*10);if(sisa<days.length)return null;
- const dasar=Math.floor(sisa/days.length),lebih=sisa-dasar*days.length;
- return{ada,rows:days.map((x,i)=>({date:x.date,n:(dasar+(i>=days.length-lebih?1:0))/10}))};
-}
-function isiPakanB2(){
- const p=pondById('B2'),r=rencanaPakanB2(p);if(!r)return;
- const c=p.cycleData,lama=Number(c.feedTotalManualKg||0);
- if(!confirm('Isi pakan B2 DOC 1–69?\n\n'+r.rows.length+' hari kosong diisi, total DOC 1–69 menjadi 2.050 kg.'+(r.ada?' Sudah tercatat: '+r.ada+' kg.':'')+(lama?'\nAngka total tanpa rincian ('+lama+' kg) diganti, supaya tidak dobel.':'')))return;
- const base=Date.now(),stamp=new Date().toISOString();
- r.rows.forEach((x,i)=>state.logs.push({id:base+i,type:'Pakan',pondId:'B2',cycleId:c.cycleId,amount:String(x.n),unit:'kg',date:x.date,time:'',note:'Susulan',details:{susulan:true,diinputPada:stamp}}));
- c.feedTotalManualKg=0;c.updatedAt=stamp;
- save();render();notify('Pakan B2 DOC 1–69 terisi · total 2.050 kg');
-}
 function missedFeedButton(p){
- const isi=rencanaPakanB2(p)?'<div class="row-actions"><button class="action" onclick="isiPakanB2()">Isi pakan DOC 1–69 · total 2.050 kg</button></div>':'';
  const n=missedFeedDocs(p).length;
- return isi+(n?`<div class="row-actions"><button class="action secondary" onclick="openMissedFeed('${esc(p.id)}')">Pakan terlewatkan · ${n} hari</button></div>`:'');
+ return n?`<div class="row-actions"><button class="action secondary" onclick="openMissedFeed('${esc(p.id)}')">Pakan terlewatkan · ${n} hari</button></div>`:'';
 }
 function missedFeedAccess(pondId){
  const a=window.SEMARFARM_AUTH_SESSION||{},role=String(a.role||state.settings.userRole||'owner').toLowerCase(),block=String(a.assignedBlock||document.body.dataset.memberBlock||'').toUpperCase(),p=pondById(pondId);
@@ -2123,112 +2121,7 @@ function saveMissedFeed(e,pondId){
  save();closeSheet();render();
  notify(rows.length+' catatan pakan susulan tersimpan'+(invalid?' · '+invalid+' dilewati (angka tidak valid)':''));
 }
-async function koreksiPakanBlokC(){
- const button=event?.currentTarget;
- if(button?.dataset.busy==="1")return;
- const session=window.SEMARFARM_AUTH_SESSION;
- if(!session||session.status!=="active"||session.role!=="owner"){notify("Akses ditolak. Login menggunakan akun Owner SEMARfarm.");return}
- /* Hasil audit kertas "Form monitoring pakan & order gudang" vs data aplikasi. Ubah angka di sini bila perlu. */
- const FIX=[{pond:"C1",doc:23,amount:"18"},{pond:"C2",doc:23,amount:"15"},{pond:"C4",doc:42,amount:"50"}];
- const DUP={pond:"C1",doc:36};
- const dateOf=(c,doc)=>{const [y,m,d]=String(c.startDate).split("-").map(Number);return new Date(Date.UTC(y,m-1,d+doc-1)).toISOString().slice(0,10)};
- const feedOf=(pid,doc)=>{const p=state.ponds.find(x=>x.id===pid),c=p&&p.cycleData;if(!c||!c.startDate)return[];const date=dateOf(c,doc);return state.logs.filter(l=>l.pondId===pid&&l.type==="Pakan"&&l.date===date&&(!c.cycleId||l.cycleId===c.cycleId))};
- const edits=[],skips=[],voids=[];
- for(const f of FIX){
-  const ls=feedOf(f.pond,f.doc);
-  if(ls.length!==1){skips.push(f.pond+" DOC "+f.doc+": "+ls.length+" catatan, dilewati");continue}
-  if(Number(ls[0].amount)===Number(f.amount))continue;
-  edits.push({log:ls[0],amount:f.amount,text:f.pond+" DOC "+f.doc+": "+ls[0].amount+" → "+f.amount+" kg"});
- }
- const dups=feedOf(DUP.pond,DUP.doc);
- if(dups.length>1){
-  const keep=dups.find(l=>l.note==="Impor Blok C")||dups[0];
-  dups.filter(l=>l!==keep).forEach(l=>voids.push({log:l,text:DUP.pond+" DOC "+DUP.doc+": catatan ganda "+l.amount+" kg dibatalkan"}));
- }
- if(!edits.length&&!voids.length){notify(skips.length?skips.join("; "):"Data pakan Blok C sudah sesuai koreksi");return}
- const ringkas=[...edits,...voids].map(x=>"• "+x.text).join("\n");
- if(!confirm("Terapkan koreksi pakan Blok C?\n\n"+ringkas+(skips.length?"\n\nDilewati:\n"+skips.join("\n"):"")+"\n\nCatatan ganda tidak dihapus, hanya ditandai Dibatalkan."))return;
- edits.forEach(x=>{x.log.amount=x.amount;x.log.note=(x.log.note?x.log.note+" · ":"")+"Dikoreksi dari kertas"});
- voids.forEach(x=>{const l=x.log;l.note="Dibatalkan: Pakan ganda "+l.amount+" kg (DOC "+DUP.doc+")";l.type="Dibatalkan";l.amount=0});
- save();render();
- notify("Koreksi pakan Blok C diterapkan: "+edits.length+" diubah, "+voids.length+" dibatalkan");
-}
-async function importBlokBData(){
- const button=event?.currentTarget;
- if(button?.dataset.busy==="1")return;
- if(button){button.dataset.busy="1";button.disabled=true;button.textContent="Memproses data Blok B…";}
- const done=(message,ok=false)=>{
-   if(button){button.dataset.busy="";button.disabled=false;button.textContent="Input data Blok B · 5 kolam";}
-   notify(message);
- };
- try{
-   const session=window.SEMARFARM_AUTH_SESSION;
-   const firebase=window.SEMARFARM_FIREBASE_DIAGNOSTICS;
-   const user=firebase?.currentUser?.();
-   if(!session||session.status!=="active"||session.role!=="owner"||!user||user.uid!==session.uid){
-     done("Akses ditolak. Login menggunakan akun Owner SEMARfarm.");
-     return;
-   }
-   if(user.uid!=="GhqnPDV3irNvLraaUfY303zDZSi2"){
-     done("Akun ini bukan Owner utama yang terdaftar.");
-     return;
-   }
-   const rows=[
-    {id:"B1",seed:"CP",name:"Wetan",feed:1566,start:"2026-09-30",status:"active",harvest:{type:"Panen parsial",date:"2026-12-02",kg:391,size:130,price:0,partial:true}},
-    {id:"B2",seed:"CP",name:"Tengah",feed:2033,start:"2026-09-30",status:"active",harvest:{type:"Panen parsial",date:"2026-12-02",kg:502,size:95,price:0,partial:true}},
-    {id:"B3",seed:"VIP",name:"Kulon",feed:1102,start:"2026-09-15",status:"closed",harvest:{type:"Panen akhir",date:"2026-11-12",kg:537,size:235,price:0,partial:false}},
-    {id:"B4",seed:"TKP",name:"Kidul",feed:877,start:"2026-10-15",status:"closed",harvest:{type:"Panen akhir",date:"2026-12-06",kg:687,size:135,price:52000,partial:false}},
-    {id:"B5",seed:"TKP",name:"Lor",feed:740,start:"2026-10-15",status:"closed",harvest:{type:"Panen akhir",date:"2026-12-06",kg:525,size:210,price:41000,partial:false}}
-   ];
-   const accepted=confirm("Masukkan data awal Blok B ke Firestore?\n\n5 kolam · pakan 6.318 kg · panen 5 catatan.\nHanya dokumen B1–B5 dan catatan panennya yang dibuat/diperbarui. Blok A, C, tugas, dan sampling tidak disentuh.");
-   if(!accepted){done("Input Blok B dibatalkan.");return;}
-   const diag=window.SEMARFARM_FIREBASE_DIAGNOSTICS;
-   const getDocRef=diag?.getBlokBDoc;
-   const write=diag?.writeBlokBDoc;
-   if(typeof getDocRef!=="function"||typeof write!=="function"){
-     done("Modul koneksi Firestore belum memuat fungsi input Blok B. Muat ulang aplikasi.");
-     return;
-   }
-   const results=[];
-   for(const row of rows){
-     const existing=await getDocRef(row.id);
-     const old=existing?.exists?existing.data:null;
-     const previousCycle=old?.cycleData;
-     const importedCycleId="import-"+row.id+"-"+row.start;
-     const sameCycle=previousCycle?.startDate===row.start;
-     const cycle=sameCycle?{...previousCycle}:{cycleId:importedCycleId,pondId:row.id,startDate:row.start,logsStart:0,harvests:[],harvest:null,createdAt:new Date().toISOString()};
-     cycle.cycleId=cycle.cycleId||importedCycleId;
-     cycle.pondId=row.id;cycle.seedName=row.seed;cycle.startDate=row.start;cycle.status=row.status;
-     if(row.status==="closed")cycle.endDate=row.harvest.date;else delete cycle.endDate;
-     cycle.feedTotalManualKg=row.feed;
-     const h=row.harvest;
-     const detail={date:h.date,kg:h.kg,count:0,price:h.price,note:"Data awal Blok B",partial:h.partial,size:h.size};
-     if(h.partial){
-       cycle.harvests=Array.isArray(cycle.harvests)?cycle.harvests:[];
-       if(!cycle.harvests.some(x=>x.date===h.date&&Number(x.kg)===h.kg))cycle.harvests.push(detail);
-     }else cycle.harvest={...cycle.harvest,...detail};
-     const cycleHistory=Array.isArray(old?.cycleHistory)?[...old.cycleHistory]:[];
-     if(!sameCycle&&previousCycle?.cycleId&&!cycleHistory.some(x=>x.cycleId===previousCycle.cycleId))cycleHistory.push(previousCycle);
-     const pond={...(old||{}),id:row.id,block:"B",name:row.name,cycle:row.seed,archived:false,cycleData:cycle,cycleHistory,age:""};
-     const log={id:"seed-blokB-"+row.id+"-"+(h.partial?"partial1":"final"),type:h.type,pondId:row.id,cycleId:cycle.cycleId,date:h.date,time:"",amount:h.kg,unit:"kg",details:detail,block:"B",createdBy:user.uid};
-     await write(row.id,pond,log);
-     results.push(row.id);
-   }
-   done("Berhasil mengirim data Blok B: "+results.join(", ")+". Periksa rekap tiap kolam.",true);
-   try{
-     for(const row of rows){
-       const pond=pondById(row.id);
-       if(pond)Object.assign(pond,(await getDocRef(row.id)).data);
-     }
-     save();render();
-   }catch(refreshError){console.warn("Refresh Blok B dilewati:",refreshError);}
- }catch(error){
-   console.error("Input Blok B gagal:",error);
-   const code=error?.code||error?.message||"Kesalahan tidak diketahui";
-   done("Gagal input Blok B: "+code);
- }
-}
-window.importBlokBData=importBlokBData;
+
 function usersPage(){
   setTimeout(loadJoinRequests, 60);
   return `${backHead('Pengguna')}<div class="panel"><div class="section-title"><h2>Persetujuan akun</h2><button class="textbtn" onclick="window.SEMARFARM_USERS?.reload()">Perbarui</button></div><div id="joinRequestsStatus" class="subtle" style="margin:0 0 12px">Memeriksa permintaan untuk Owner…</div><div id="joinRequestsList"><div class="empty">Memuat daftar permohonan…</div></div></div><div class="panel" style="margin-top:12px"><div class="subtle">Permohonan yang berstatus menunggu akan tampil di sini. Setujui untuk membuat akses anggota aktif sesuai posisi dan blok yang diminta.</div></div>`;
@@ -2288,22 +2181,10 @@ window.SEMARFARM_PUSH_NOTIFICATION=function({requestUid,title,message,category='
   state.notifications.unshift({id:Date.now()+state.notifications.length,joinRequestUid:requestUid,category,title,message,time:new Date().toLocaleString('id-ID'),read:false});
   save();updateNotifDot();
 };
-function openPage(which){page=which;render()}function setTaskFilter(f){taskFilter=f;render()}function go(p){page=p;render()}function syncAutoTasks(){const before=JSON.stringify(state.tasks);let today=todayLocal();state.tasks=state.tasks.filter(t=>!t.autoGenerated||t.date===today);activePonds().forEach(p=>{let c=p.cycleData;if(!c||c.status!=='active'||!c.startDate)return;let start=new Date(c.startDate+'T12:00:00'),now=new Date(today+'T12:00:00'),age=Math.floor((now-start)/86400000)+1;if(age<1)return;[['Pemberian pakan','Pakan','08:00'],['Monitor air','Kualitas air','10:00']].forEach(([title,type,time])=>{let done=state.logs.some(l=>l.pondId===p.id&&l.type===type&&l.date===today);let key='auto-'+p.id+'-'+type+'-'+today;if(!state.tasks.some(t=>t.autoKey===key))state.tasks.push({id:key,title,pondId:p.id,date:today,time,done,autoGenerated:true,autoKey:key});else{let t=state.tasks.find(t=>t.autoKey===key);if(t.done!==done)t.done=done}});if(age>=30&&(age-30)%7===0){let done=state.logs.some(l=>l.pondId===p.id&&l.type==='Sampling'&&l.date===today),key='auto-'+p.id+'-Sampling-'+today;if(!state.tasks.some(t=>t.autoKey===key))state.tasks.push({id:key,title:'Sampling','pondId':p.id,date:today,time:'14:00',done,autoGenerated:true,autoKey:key})}});if(JSON.stringify(state.tasks)!==before)save()}let semarMotionObserver=null;function applyScrollMotion(){const root=$('main');if(!root)return;if(semarMotionObserver){semarMotionObserver.disconnect();semarMotionObserver=null}const targets=root.querySelectorAll('.panel,.pond-card,.taskrow,.setting-tile,.metric,.detail-hero,.hero,.stat,.empty,.activity-row,.home-history-row,.section-title');targets.forEach((el,i)=>{el.classList.add('motion-reveal');el.style.setProperty('--motion-delay',Math.min(i%6,5)*30+'ms')});if(!('IntersectionObserver'in window)){targets.forEach(el=>el.classList.add('motion-visible'));return}semarMotionObserver=new IntersectionObserver(entries=>entries.forEach(entry=>{if(entry.isIntersecting){const t=entry.target;t.classList.add('motion-visible');semarMotionObserver.unobserve(t);setTimeout(()=>{t.classList.remove('motion-reveal','motion-visible');t.style.removeProperty('--motion-delay')},900)}}),{threshold:.08,rootMargin:'0px 0px -18px 0px'});targets.forEach(el=>semarMotionObserver.observe(el))}function fixBlokCTebar(){try{const ses=window.SEMARFARM_AUTH_SESSION;if(ses&&ses.status==="active"&&ses.role!=="owner")return;let changed=false;(state.ponds||[]).forEach(p=>{if(!/^C\d/i.test(String(p.id||"")))return;const c=p.cycleData;if(!c)return;if(Number(c.stockCount||0)<1000){c.stockCount=150000;c.updatedAt=new Date().toISOString();p.population=150000;changed=true}else if(Number(p.population||0)>0&&Number(p.population)<1000&&Number(c.stockCount)===150000){p.population=150000;changed=true}});if(changed)save()}catch(e){console.warn("Tebar Blok C dilewati:",e)}}
-function render(){fixBlokCTebar();syncAutoTasks();let map={home,ponds:pondsPage,pondDetail,tasks:tasksPage,settings:settingsPage,profile:profilePage,notifications:notificationsPage,diagnostics:diagnosticsPage,appearance:appearancePage,data:dataPage,users:usersPage,about:aboutPage,livechat:()=>window.livechatPage()};$('main').innerHTML=(map[page]||home)();const main=$('main');main.classList.remove('motion-page-enter');void main.offsetWidth;main.classList.add('motion-page-enter');applyScrollMotion();if(page==="diagnostics"){const b=$("diagRun");if(b)b.onclick=runDeviceDiagnostics;runDeviceDiagnostics();}document.querySelectorAll('.navbtn').forEach(b=>b.classList.toggle('active',b.dataset.nav===page));window.scrollTo({top:0,behavior:'instant'});updateNotifDot()}window.SEMARFARM_APPLY_FIRESTORE_DATA = function(patch) {
-  let blockCNamesChanged = false;
-  const blockCNames = { C1:'Kidul wetan', C2:'Lor wetan', C3:'Kidul kulon', C4:'Lor kulon' };
-  if (Array.isArray(patch.ponds)) patch.ponds = patch.ponds.map(p => {
-    const id = String(p.id || '').toUpperCase();
-    const block = String(p.block || id.charAt(0)).toUpperCase().replace('BLOK', '').trim();
-    if (block === 'C' && blockCNames[id] && p.name !== blockCNames[id]) {
-      blockCNamesChanged = true;
-      return { ...p, name: blockCNames[id] };
-    }
-    return p;
-  });
+function openPage(which){page=which;render()}function setTaskFilter(f){taskFilter=f;render()}function go(p){page=p;render()}function syncAutoTasks(){const before=JSON.stringify(state.tasks);let today=todayLocal();state.tasks=state.tasks.filter(t=>!t.autoGenerated||t.date===today);activePonds().forEach(p=>{let c=p.cycleData;if(!c||c.status!=='active'||!c.startDate)return;let start=new Date(c.startDate+'T12:00:00'),now=new Date(today+'T12:00:00'),age=Math.floor((now-start)/86400000)+1;if(age<1)return;[['Pemberian pakan','Pakan','08:00'],['Monitor air','Kualitas air','10:00']].forEach(([title,type,time])=>{let done=state.logs.some(l=>l.pondId===p.id&&l.type===type&&l.date===today);let key='auto-'+p.id+'-'+type+'-'+today;if(!state.tasks.some(t=>t.autoKey===key))state.tasks.push({id:key,title,pondId:p.id,date:today,time,done,autoGenerated:true,autoKey:key});else{let t=state.tasks.find(t=>t.autoKey===key);if(t.done!==done)t.done=done}});if(age>=30&&(age-30)%7===0){let done=state.logs.some(l=>l.pondId===p.id&&l.type==='Sampling'&&l.date===today),key='auto-'+p.id+'-Sampling-'+today;if(!state.tasks.some(t=>t.autoKey===key))state.tasks.push({id:key,title:'Sampling','pondId':p.id,date:today,time:'14:00',done,autoGenerated:true,autoKey:key})}});if(JSON.stringify(state.tasks)!==before)save()}let semarMotionObserver=null;function applyScrollMotion(){const root=$('main');if(!root)return;if(semarMotionObserver){semarMotionObserver.disconnect();semarMotionObserver=null}const targets=root.querySelectorAll('.panel,.pond-card,.taskrow,.setting-tile,.metric,.detail-hero,.hero,.stat,.empty,.activity-row,.home-history-row,.section-title');targets.forEach((el,i)=>{el.classList.add('motion-reveal');el.style.setProperty('--motion-delay',Math.min(i%6,5)*30+'ms')});if(!('IntersectionObserver'in window)){targets.forEach(el=>el.classList.add('motion-visible'));return}semarMotionObserver=new IntersectionObserver(entries=>entries.forEach(entry=>{if(entry.isIntersecting){const t=entry.target;t.classList.add('motion-visible');semarMotionObserver.unobserve(t);setTimeout(()=>{t.classList.remove('motion-reveal','motion-visible');t.style.removeProperty('--motion-delay')},900)}}),{threshold:.08,rootMargin:'0px 0px -18px 0px'});targets.forEach(el=>semarMotionObserver.observe(el))}
+function render(){syncAutoTasks();let map={home,ponds:pondsPage,pondDetail,tasks:tasksPage,settings:settingsPage,profile:profilePage,notifications:notificationsPage,diagnostics:diagnosticsPage,appearance:appearancePage,data:dataPage,users:usersPage,about:aboutPage,livechat:()=>window.livechatPage()};$('main').innerHTML=(map[page]||home)();const main=$('main');main.classList.remove('motion-page-enter');void main.offsetWidth;main.classList.add('motion-page-enter');applyScrollMotion();if(page==="diagnostics"){const b=$("diagRun");if(b)b.onclick=runDeviceDiagnostics;runDeviceDiagnostics();}document.querySelectorAll('.navbtn').forEach(b=>b.classList.toggle('active',b.dataset.nav===page));window.scrollTo({top:0,behavior:'instant'});updateNotifDot()}window.SEMARFARM_APPLY_FIRESTORE_DATA = function(patch) {
   Object.assign(state, patch);
   try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (error) { console.warn('Cache lokal dilewati', error); }
-  if (blockCNamesChanged && window.SEMARFARM_AUTH_SESSION?.role === 'owner') save();
   render();
 };
 function openSheet(title,body){$('sheet').innerHTML=`<div class="sheethead"><h2>${title}</h2><button class="close" onclick="closeSheet()">×</button></div><div class="sheet-content">${body}</div>`;clearTimeout(window.__sheetT);$('overlay').classList.remove('closing','hidden');$('sheet').querySelector('.sheet-content')?.scrollTo?.(0,0)}function closeSheet(){const o=$('overlay');if(!o||o.classList.contains('hidden'))return;if(matchMedia('(prefers-reduced-motion: reduce)').matches){o.classList.add('hidden');return}o.classList.add('closing');clearTimeout(window.__sheetT);window.__sheetT=setTimeout(()=>{o.classList.add('hidden');o.classList.remove('closing')},180)}function overlayClose(e){if(e.target===$('overlay'))closeSheet()}
