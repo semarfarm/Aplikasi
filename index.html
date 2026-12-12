@@ -1387,6 +1387,8 @@ window.SEMARFARM_KOSONGKAN_BLOK_A = async () => {
     const answer = prompt("Cadangan Blok A sudah diunduh. Pastikan filenya ada.\n\nAkan dihapus PERMANEN: " + logs.length + " catatan, " + tasks.length + " tugas, " + orders.length + " order gudang, dan data siklus & panen " + ponds.length + " kolam (" + ponds.map(d => d.id).join(", ") + ").\n\nKetik KOSONGKAN untuk lanjut.");
     if (String(answer || "").trim().toUpperCase() !== "KOSONGKAN") { say("Dibatalkan, tidak ada data yang dihapus."); return; }
 
+    // Sinkron dimatikan dulu supaya data lama di HP tidak terunggah lagi saat proses hapus.
+    stopStructuredRealtime();
     const ops = [...logs, ...tasks, ...orders].map(d => ({ ref:d.ref }));
     ponds.forEach(d => {
       const p = d.data();
@@ -1402,11 +1404,18 @@ window.SEMARFARM_KOSONGKAN_BLOK_A = async () => {
       const list = JSON.parse(localStorage.getItem(key) || "[]");
       localStorage.setItem(key, JSON.stringify(list.filter(o => !isAOrder(o))));
     });
-    window.__GUDANG_ORDERS = (window.__GUDANG_ORDERS || []).filter(o => !isAOrder(o));
-    say("Blok A sudah kosong. Kolam siap untuk tebar.");
+    const draft = JSON.parse(localStorage.getItem("semarfarm_panen_draft_v1") || "null");
+    if (String(draft?.pondId || "").toUpperCase().startsWith("A")) localStorage.removeItem("semarfarm_panen_draft_v1");
+    localStorage.removeItem("semarfarm-compact-v1");
+
+    // Cek ulang langsung ke cloud.
+    const sisa = (await read("activityLogs")).filter(d => isA(d, false)).length;
+    alert(sisa ? "Masih ada " + sisa + " catatan Blok A. Kirim tangkapan layar pesan ini." : "Selesai. Sisa catatan Blok A di cloud: 0. Aplikasi akan dimuat ulang.");
+    location.reload();
   } catch (error) {
     console.error("Kosongkan Blok A:", error);
-    say("Gagal mengosongkan Blok A: " + (error.code || error.message));
+    alert("Gagal mengosongkan Blok A: " + (error.code || error.message));
+    location.reload();
   }
 };
 
