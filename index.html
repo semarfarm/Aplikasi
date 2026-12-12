@@ -2785,7 +2785,7 @@ const lastDoc=Math.max(0,Number(docEnd)||0,...Object.keys(byDoc).map(Number)),gr
 const lastFed=(Number(docEnd)||0)-1,missDocs=[];for(let n=1;n<=lastFed;n++)if(!byDoc[n])missDocs.push(n);
 const weekRows=[];for(let w=0;w*7<lastDoc;w++){let s=0,e=0;const a=w*7+1,b=Math.min(w*7+7,lastDoc);for(let k=a;k<=b;k++)if(byDoc[k]){s+=byDoc[k];e++}weekRows.push(['Minggu '+(w+1),'DOC '+a+'–'+b,num(s,1),e?num(s/e,1):na])}
 const missLine=missDocs.length?`<div class="rk-line"><span>Hari tanpa catatan pakan</span><b class="rk-miss">${missDocs.length} hari</b></div>`:'',weekTbl=weekRows.length?table(['Minggu','DOC','Total (kg)','Rata-rata/hari'],weekRows,{r:[2,3]}):'';
-const pakan=feed.length?section('Pakan per DOC',num(feed.length)+' pemberian · aktual',`<div class="rk-feed" style="grid-template-rows:repeat(${gridRows},auto)">${Array.from({length:lastDoc},(_,i)=>`<div><span>${i+1}</span><b${byDoc[i+1]||i+1>lastFed?'':' class="rk-miss"'}>${byDoc[i+1]?num(byDoc[i+1],2):na}</b></div>`).join('')}</div>${missLine}${weekTbl}${manualFeed>0?`<div class="rk-line"><span>Pakan manual (tanpa tanggal)</span><b>${num(manualFeed,2)} kg</b></div>`:''}<div class="rk-total"><span>Total pakan</span><b>${num(totalFeed,2)} kg</b></div>`):'';
+const pakan=feed.length?section('Pakan per DOC',num(feed.length)+' pemberian · aktual',`<div class="rk-feed" style="grid-template-rows:repeat(${gridRows},auto)">${Array.from({length:lastDoc},(_,i)=>`<div><span>${i+1}.</span><b${byDoc[i+1]||i+1>lastFed?'':' class="rk-miss"'}>${byDoc[i+1]?num(byDoc[i+1],2)+' kg':na}</b></div>`).join('')}</div>${missLine}${weekTbl}${manualFeed>0?`<div class="rk-line"><span>Pakan manual (tanpa tanggal)</span><b>${num(manualFeed,2)} kg</b></div>`:''}<div class="rk-total"><span>Total pakan</span><b>${num(totalFeed,2)} kg</b></div>`):'';
 /* Kualitas air: kolom hanya muncul bila ada datanya */
 const gv=(l,k)=>{const v=(l.details||{})[k];return blank(v)?l[k]:v},wcols=[['temp','Suhu'],['ph','pH'],['do','DO']].filter(([k])=>water.some(l=>!blank(gv(l,k))));
 const air=water.length?section('Kualitas air',water.length+' pengecekan',table(['Tanggal','Warna air',...wcols.map(x=>x[1])],sorted(water).map(l=>{const sub=[gv(l,'clarity'),gv(l,'extra'),l.note||(l.details||{}).note].filter(v=>!blank(v)).map(esc).join(' · '),col=gv(l,'waterColor');return[`<span class="nw">${tglS(l.date)}</span>`,(blank(col)?na:esc(col))+(sub?`<small class="rk-sub">${sub}</small>`:''),...wcols.map(([k])=>dash(esc(gv(l,k)??'')))]}),{r:wcols.map((x,i)=>i+2)}),'fold'):'';
@@ -2829,8 +2829,8 @@ const css=`#cycleReportContent{-webkit-print-color-adjust:exact;print-color-adju
 #cycleReportContent .rk-kv small{display:block;color:#7a808a;font-size:10px;font-weight:700;letter-spacing:.04em;text-transform:uppercase}
 #cycleReportContent .rk-kv b{display:block;font-size:13px;font-weight:700;margin-top:1px;overflow-wrap:anywhere}
 #cycleReportContent .rk-feed{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);column-gap:12px;font-size:12px}
-#cycleReportContent .rk-feed div{display:flex;justify-content:space-between;gap:4px;padding:5px 2px;border-bottom:1px solid #ececee}
-#cycleReportContent .rk-feed span{color:#8a909a;font-size:11px}
+#cycleReportContent .rk-feed div{display:flex;justify-content:flex-start;align-items:baseline;gap:5px;white-space:nowrap;padding:5px 2px;border-bottom:1px solid #ececee}
+#cycleReportContent .rk-feed span{color:#8a909a;font-size:11px;min-width:3ch}
 #cycleReportContent .rk-feed b{font-weight:600}
 #cycleReportContent .rk-line{display:flex;justify-content:space-between;padding:8px 2px 0;color:#707680;font-size:11.5px}
 #cycleReportContent .rk-total{display:flex;justify-content:space-between;padding:9px 2px 0;margin-top:8px;border-top:1.5px solid #20232a;font-weight:800;font-size:13px}
